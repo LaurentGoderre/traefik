@@ -5,6 +5,8 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/http"
+	"strconv"
+	"strings"
 	"text/template"
 	"time"
 
@@ -78,7 +80,7 @@ func parseContainer(container dockertypes.ContainerJSON) dockerData {
 
 	if container.NetworkSettings != nil {
 		if container.NetworkSettings.Ports != nil {
-			dData.NetworkSettings.Ports = container.NetworkSettings.Ports
+			dData.NetworkSettings.Ports = expandPortMap(container.NetworkSettings.Ports)
 		}
 		if container.NetworkSettings.Networks != nil {
 			dData.NetworkSettings.Networks = make(map[string]*networkData)
@@ -213,4 +215,51 @@ func getServiceName(container dockerData) string {
 	}
 
 	return provider.Normalize(serviceName)
+}
+
+// expandPortMap returns a PortMap in which any range-formatted keys (e.g.
+// "12000-13000/tcp", as produced by Docker's `expose: ["12000-13000"]` syntax)
+// have been expanded into individual port entries that share the original
+// PortBindings. Non-range keys are passed through unchanged. Malformed range
+// keys are dropped after being logged so a single bad entry does not prevent
+// the container from being routed.
+func expandPortMap(ports nat.PortMap) nat.PortMap {
+	result := make(nat.PortMap, len(ports))
+	for port, bindings := range ports {
+		expanded, err := expandPortRange(port)
+		if err != nil {
+			log.Warn().Err(err).Msgf("Ignoring malformed port entry %q", string(port))
+			continue
+		}
+		for _, p := range expanded {
+			result[p] = bindings
+		}
+	}
+	return result
+}
+
+// expandPortRange returns the list of individual ports represented by port.
+// For a regular port like "80/tcp" it returns a single-element slice; for a
+// range like "8000-8002/tcp" it returns ["8000/tcp", "8001/tcp", "8002/tcp"].
+func expandPortRange(port nat.Port) ([]nat.Port, error) {
+	portPart := port.Port()
+	if !strings.Contains(portPart, "-") {
+		return []nat.Port{port}, nil
+	}
+
+	start, end, err := nat.ParsePortRange(portPart)
+	if err != nil {
+		return nil, fmt.Errorf("invalid port range %q: %w", string(port), err)
+	}
+
+	proto := port.Proto()
+	expanded := make([]nat.Port, 0, end-start+1)
+	for p := start; p <= end; p++ {
+		np, err := nat.NewPort(proto, strconv.FormatUint(p, 10))
+		if err != nil {
+			return nil, fmt.Errorf("invalid port range %q: %w", string(port), err)
+		}
+		expanded = append(expanded, np)
+	}
+	return expanded, nil
 }
